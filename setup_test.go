@@ -59,11 +59,13 @@ func TestSetupDockerDiscovery(t *testing.T) {
 	compose_domain compose.loc
 	hostname_domain home.example.org
 	domain docker.loc
+	domain_group def
 	network_aliases %s
 }
 	docker tcp://192.11.0.1:2375 {
 	compose_domain other.loc
 	hostname_domain other.example.org
+	domain_group tcp
 	domain other.loc
 	network_aliases %s
 }`, networkName, networkName))
@@ -87,11 +89,16 @@ func TestSetupDockerDiscovery(t *testing.T) {
 		assert.Nil(t, e)
 
 		_ = ipOk(t, dd, "myproject.loc.", address)
+		_ = ipOk(t, dd, "def-myproject.loc.", address)
+		ipNotOk(t, dd, "defmyproject.loc.")
 		ipNotOk(t, dd, "wrong.loc.")
 		_ = ipOk(t, dd, "nginx.home.example.org.", address)
+		_ = ipOk(t, dd, "def-nginx.home.example.org.", address)
 		ipNotOk(t, dd, "wrong.home.example.org.")
 		_ = ipOk(t, dd, "label-host.loc.", address)
+		_ = ipOk(t, dd, "def-label-host.loc.", address)
 		_ = ipOk(t, dd, "cservice.cproject.compose.loc.", address)
+		_ = ipOk(t, dd, "def-cservice.cproject.compose.loc.", address)
 
 		containerInfo := ipOk(t, dd, fmt.Sprintf("%s.docker.loc.", container.Name), address)
 		assert.Equal(t, container.Name, containerInfo.container.Name)
@@ -105,11 +112,16 @@ func TestSetupDockerDiscovery(t *testing.T) {
 		assert.Nil(t, e)
 
 		_ = ipOk(t, dd2, "myproject.loc.", address)
+		_ = ipOk(t, dd2, "tcp-myproject.loc.", address)
+		ipNotOk(t, dd2, "tcpmyproject.loc.")
 		ipNotOk(t, dd2, "wrong.loc.")
 		_ = ipOk(t, dd2, "nginx.other.example.org.", address)
+		_ = ipOk(t, dd2, "tcp-nginx.other.example.org.", address)
 		ipNotOk(t, dd2, "wrong.other.example.org.")
 		_ = ipOk(t, dd2, "label-host.loc.", address)
+		_ = ipOk(t, dd2, "tcp-label-host.loc.", address)
 		_ = ipOk(t, dd2, "cservice.cproject.other.loc.", address)
+		_ = ipOk(t, dd2, "tcp-cservice.cproject.other.loc.", address)
 
 		containerInfo := ipOk(t, dd2, fmt.Sprintf("%s.other.loc.", container.Name), address)
 		assert.Equal(t, container.Name, containerInfo.container.Name)

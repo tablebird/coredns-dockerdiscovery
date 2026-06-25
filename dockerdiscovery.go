@@ -35,6 +35,7 @@ type DockerDiscovery struct {
 	dockerEndpoint []string
 	resolvers      []ContainerDomainResolver
 	dockerClients  []*dockerapi.Client
+	group          string // group name for docker
 
 	mutex            sync.RWMutex
 	containerInfoMap ContainerInfoMap
@@ -58,6 +59,16 @@ func (dd *DockerDiscovery) resolveDomainsByContainer(container *dockerapi.Contai
 			log.Printf("[docker] Error resolving container domains %s", err)
 		}
 		domains = append(domains, d...)
+
+		group := dd.group
+		var groupDomain []string
+		if len(group) > 0 {
+			// add group name to the domain
+			for i := 0; i < len(d); i++ {
+				groupDomain = append(groupDomain, fmt.Sprintf("%s-%s", group, d[i]))
+			}
+		}
+		domains = append(domains, groupDomain...)
 	}
 
 	return domains, nil
