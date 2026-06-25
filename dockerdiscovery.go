@@ -32,9 +32,9 @@ type ContainerDomainResolver interface {
 // DockerDiscovery is a plugin that conforms to the coredns plugin interface
 type DockerDiscovery struct {
 	Next           plugin.Handler
-	dockerEndpoint string
+	dockerEndpoint []string
 	resolvers      []ContainerDomainResolver
-	dockerClient   *dockerapi.Client
+	dockerClients  []*dockerapi.Client
 
 	mutex            sync.RWMutex
 	containerInfoMap ContainerInfoMap
@@ -44,7 +44,7 @@ type DockerDiscovery struct {
 // NewDockerDiscovery constructs a new DockerDiscovery object
 func NewDockerDiscovery(dockerEndpoint string) *DockerDiscovery {
 	return &DockerDiscovery{
-		dockerEndpoint:   dockerEndpoint,
+		dockerEndpoint:   []string{dockerEndpoint},
 		containerInfoMap: make(ContainerInfoMap),
 		ttl:              3600,
 	}
@@ -63,19 +63,20 @@ func (dd *DockerDiscovery) resolveDomainsByContainer(container *dockerapi.Contai
 	return domains, nil
 }
 
-func (dd *DockerDiscovery) containerInfoByDomain(requestName string) (*ContainerInfo, error) {
+func (dd *DockerDiscovery) containerInfoByDomain(requestName string) ([]*ContainerInfo, error) {
 	dd.mutex.RLock()
 	defer dd.mutex.RUnlock()
 
+	var containerInfos []*ContainerInfo
 	for _, containerInfo := range dd.containerInfoMap {
 		for _, d := range containerInfo.domains {
 			if fmt.Sprintf("%s.", d) == requestName { // qualified domain name must be specified with a trailing dot
-				return containerInfo, nil
+				containerInfos = append(containerInfos, containerInfo)
 			}
 		}
 	}
 
-	return nil, nil
+	return containerInfos, nil
 }
 
 // ServeDNS implements plugin.Handler
@@ -84,25 +85,35 @@ func (dd *DockerDiscovery) ServeDNS(ctx context.Context, w dns.ResponseWriter, r
 	var answers []dns.RR
 	switch state.QType() {
 	case dns.TypeA:
-		containerInfo, _ := dd.containerInfoByDomain(state.QName())
-		if containerInfo != nil {
-			answers = getAnswer(state.Name(), []net.IP{containerInfo.address}, dd.ttl, false)
+		containerInfos, _ := dd.containerInfoByDomain(state.QName())
+		if len(containerInfos) > 0 {
+			for i := 0; i < len(containerInfos); i++ {
+				containerInfo := containerInfos[i]
+				answer := getAnswer(state.Name(), []net.IP{containerInfo.address}, dd.ttl, false)
+				answers = append(answers, answer...)
+			}
 		}
 	case dns.TypeAAAA:
-		containerInfo, _ := dd.containerInfoByDomain(state.QName())
-		if containerInfo != nil && containerInfo.address6 != nil {
-			answers = getAnswer(state.Name(), []net.IP{containerInfo.address6}, dd.ttl, true)
-		} else if containerInfo != nil && containerInfo.address != nil {
-			// in acordance with https://tools.ietf.org/html/rfc6147#section-5.1.2 we should return an empty answer section if no AAAA records are available and a A record is available when the client requested AAAA
-			record := new(dns.AAAA)
-			record.Hdr = dns.RR_Header{
-				Name:   state.Name(),
-				Rrtype: dns.TypeAAAA,
-				Class:  dns.ClassINET,
-				Ttl:    dd.ttl,
-				Rdlength: 0,
+		containerInfos, _ := dd.containerInfoByDomain(state.QName())
+		if len(containerInfos) > 0 {
+			for i := 0; i < len(containerInfos); i++ {
+				containerInfo := containerInfos[i]
+				if containerInfo.address6 != nil {
+					answers = getAnswer(state.Name(), []net.IP{containerInfo.address6}, dd.ttl, true)
+				} else if containerInfo.address != nil {
+					// in acordance with https://tools.ietf.org/html/rfc6147#section-5.1.2 we should return an empty answer section if no AAAA records are available and a A record is available when the client requested AAAA
+					record := new(dns.AAAA)
+					record.Hdr = dns.RR_Header{
+						Name:     state.Name(),
+						Rrtype:   dns.TypeAAAA,
+						Class:    dns.ClassINET,
+						Ttl:      dd.ttl,
+						Rdlength: 0,
+					}
+					answers = append(answers, record)
+				}
 			}
-			answers = append(answers, record)
+
 		}
 	}
 
@@ -129,7 +140,7 @@ func (dd *DockerDiscovery) Name() string {
 	return "docker"
 }
 
-func (dd *DockerDiscovery) getContainerAddress(container *dockerapi.Container, v6 bool) (net.IP, error) {
+func (dd *DockerDiscovery) getContainerAddress(container *dockerapi.Container, dockerClient *dockerapi.Client, v6 bool) (net.IP, error) {
 
 	// save this away
 	netName, hasNetName := container.Config.Labels["coredns.dockerdiscovery.network"]
@@ -157,7 +168,7 @@ func (dd *DockerDiscovery) getContainerAddress(container *dockerapi.Container, v
 			log.Printf("Container %s is in another container's network namspace", container.ID[:12])
 			otherID := container.HostConfig.NetworkMode[len("container:"):]
 			var err error
-			container, err = dd.dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: otherID})
+			container, err = dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: otherID})
 			if err != nil {
 				return nil, err
 			}
@@ -193,7 +204,7 @@ func (dd *DockerDiscovery) getContainerAddress(container *dockerapi.Container, v
 	return nil, nil
 }
 
-func (dd *DockerDiscovery) updateContainerInfo(container *dockerapi.Container) error {
+func (dd *DockerDiscovery) updateContainerInfo(container *dockerapi.Container, dockerClient *dockerapi.Client) error {
 	dd.mutex.Lock()
 	defer dd.mutex.Unlock()
 
@@ -202,13 +213,13 @@ func (dd *DockerDiscovery) updateContainerInfo(container *dockerapi.Container) e
 		delete(dd.containerInfoMap, container.ID)
 	}
 
-	containerAddress, err := dd.getContainerAddress(container, false)
+	containerAddress, err := dd.getContainerAddress(container, dockerClient, false)
 	if err != nil || containerAddress == nil {
 		log.Printf("[docker] Remove container entry %s (%s)", normalizeContainerName(container), container.ID[:12])
 		return err
 	}
 
-	containerAddress6, err := dd.getContainerAddress(container, true)
+	containerAddress6, err := dd.getContainerAddress(container, dockerClient, true)
 
 	domains, _ := dd.resolveDomainsByContainer(container)
 	if len(domains) > 0 {
@@ -244,24 +255,32 @@ func (dd *DockerDiscovery) removeContainerInfo(containerID string) error {
 }
 
 func (dd *DockerDiscovery) start() error {
-	log.Println("[docker] start")
+	for i := 0; i < len(dd.dockerClients); i++ {
+		dockerClient := dd.dockerClients[i]
+		go dd.startClient(dockerClient)
+	}
+	return nil
+}
+
+func (dd *DockerDiscovery) startClient(dockerClient *dockerapi.Client) error {
+	log.Printf("[docker] start %s", dockerClient.Endpoint())
 	events := make(chan *dockerapi.APIEvents)
 
-	if err := dd.dockerClient.AddEventListener(events); err != nil {
+	if err := dockerClient.AddEventListener(events); err != nil {
 		return err
 	}
 
-	containers, err := dd.dockerClient.ListContainers(dockerapi.ListContainersOptions{})
+	containers, err := dockerClient.ListContainers(dockerapi.ListContainersOptions{})
 	if err != nil {
 		return err
 	}
 
 	for _, apiContainer := range containers {
-		container, err := dd.dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: apiContainer.ID})
+		container, err := dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: apiContainer.ID})
 		if err != nil {
 			// TODO err
 		}
-		if err := dd.updateContainerInfo(container); err != nil {
+		if err := dd.updateContainerInfo(container, dockerClient); err != nil {
 			log.Printf("[docker] Error adding A/AAAA records for container %s: %s\n", container.ID[:12], err)
 		}
 	}
@@ -273,12 +292,12 @@ func (dd *DockerDiscovery) start() error {
 			case "container:start":
 				log.Println("[docker] New container spawned. Attempt to add A/AAAA records for it")
 
-				container, err := dd.dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.ID})
+				container, err := dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.ID})
 				if err != nil {
 					log.Printf("[docker] Event error %s #%s: %s", event, msg.Actor.ID[:12], err)
 					return
 				}
-				if err := dd.updateContainerInfo(container); err != nil {
+				if err := dd.updateContainerInfo(container, dockerClient); err != nil {
 					log.Printf("[docker] Error adding A/AAAA records for container %s: %s", container.ID[:12], err)
 				}
 			case "container:die":
@@ -290,23 +309,23 @@ func (dd *DockerDiscovery) start() error {
 				// take a look https://gist.github.com/josefkarasek/be9bac36921f7bc9a61df23451594fbf for example of same event's types attributes
 				log.Printf("[docker] Container %s being connected to network %s.", msg.Actor.Attributes["container"][:12], msg.Actor.Attributes["name"])
 
-				container, err := dd.dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.Attributes["container"]})
+				container, err := dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.Attributes["container"]})
 				if err != nil {
 					log.Printf("[docker] Event error %s #%s: %s", event, msg.Actor.Attributes["container"][:12], err)
 					return
 				}
-				if err := dd.updateContainerInfo(container); err != nil {
+				if err := dd.updateContainerInfo(container, dockerClient); err != nil {
 					log.Printf("[docker] Error adding A/AAAA records for container %s: %s", container.ID[:12], err)
 				}
 			case "network:disconnect":
 				log.Printf("[docker] Container %s being disconnected from network %s", msg.Actor.Attributes["container"][:12], msg.Actor.Attributes["name"])
 
-				container, err := dd.dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.Attributes["container"]})
+				container, err := dockerClient.InspectContainerWithOptions(dockerapi.InspectContainerOptions{ID: msg.Actor.Attributes["container"]})
 				if err != nil {
 					log.Printf("[docker] Event error %s #%s: %s", event, msg.Actor.Attributes["container"][:12], err)
 					return
 				}
-				if err := dd.updateContainerInfo(container); err != nil {
+				if err := dd.updateContainerInfo(container, dockerClient); err != nil {
 					log.Printf("[docker] Error adding A/AAAA records for container %s: %s", container.ID[:12], err)
 				}
 			}

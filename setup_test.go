@@ -2,6 +2,7 @@ package dockerdiscovery
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"testing"
 
@@ -54,13 +55,21 @@ func TestConfigDockerDiscovery(t *testing.T) {
 
 func TestSetupDockerDiscovery(t *testing.T) {
 	networkName := "my_project_network_name"
-	c := caddy.NewTestController("dns", fmt.Sprintf(`docker unix:///home/user/docker.sock {
+	c := caddy.NewTestController("dns", fmt.Sprintf(`docker unix:///home/user/docker.sock tcp://192.11.0.1:2375 {
 	compose_domain compose.loc
 	hostname_domain home.example.org
 	domain docker.loc
 	network_aliases %s
-}`, networkName))
-	dd, err := createPlugin(c)
+}
+	docker tcp://192.11.0.1:2375 {
+	compose_domain other.loc
+	hostname_domain other.example.org
+	domain other.loc
+	network_aliases %s
+}`, networkName, networkName))
+	plugins, err := createPlugins(c)
+
+	log.Printf("plugins: %d", len(plugins))
 	assert.Nil(t, err)
 
 	var address = net.ParseIP("192.11.0.1")
@@ -70,9 +79,11 @@ func TestSetupDockerDiscovery(t *testing.T) {
 		genContainerDefn(address.String(), networkName, address.String()),
 	}
 
+	dd := plugins[0]
+
 	for i := range containers {
 		container := containers[i]
-		e := dd.updateContainerInfo(container)
+		e := dd.updateContainerInfo(container, dd.dockerClients[0])
 		assert.Nil(t, e)
 
 		_ = ipOk(t, dd, "myproject.loc.", address)
@@ -83,6 +94,24 @@ func TestSetupDockerDiscovery(t *testing.T) {
 		_ = ipOk(t, dd, "cservice.cproject.compose.loc.", address)
 
 		containerInfo := ipOk(t, dd, fmt.Sprintf("%s.docker.loc.", container.Name), address)
+		assert.Equal(t, container.Name, containerInfo.container.Name)
+	}
+
+	dd2 := plugins[1]
+
+	for i := range containers {
+		container := containers[i]
+		e := dd2.updateContainerInfo(container, dd2.dockerClients[0])
+		assert.Nil(t, e)
+
+		_ = ipOk(t, dd2, "myproject.loc.", address)
+		ipNotOk(t, dd2, "wrong.loc.")
+		_ = ipOk(t, dd2, "nginx.other.example.org.", address)
+		ipNotOk(t, dd2, "wrong.other.example.org.")
+		_ = ipOk(t, dd2, "label-host.loc.", address)
+		_ = ipOk(t, dd2, "cservice.cproject.other.loc.", address)
+
+		containerInfo := ipOk(t, dd2, fmt.Sprintf("%s.other.loc.", container.Name), address)
 		assert.Equal(t, container.Name, containerInfo.container.Name)
 	}
 }
@@ -99,7 +128,12 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 	domain docker.loc
 	network_aliases %s
 }`, networkName))
-	dd, err := createPlugin(c)
+	plugins, err := createPlugins(c)
+
+	log.Printf("plugins: %d", len(plugins))
+
+	dd := plugins[0]
+
 	assert.Nil(t, err)
 
 	// generate a configuration; tweak to add a second network
@@ -109,7 +143,8 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 		IPAddress: expectedAddress.String(),
 	}
 
-	err = dd.updateContainerInfo(container)
+	err = dd.updateContainerInfo(container, dd.dockerClients[0])
+	log.Printf("err: %v", err)
 	assert.Nil(t, err)
 
 	// without label, we expect the "NetworkMode" address to prevail
@@ -118,7 +153,7 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 	// now, update for the label and try this again
 
 	container.Config.Labels["coredns.dockerdiscovery.network"] = expectedNet
-	err = dd.updateContainerInfo(container)
+	err = dd.updateContainerInfo(container, dd.dockerClients[0])
 	assert.Nil(t, err)
 
 	_ = ipOk(t, dd, "label-host.loc.", expectedAddress)
@@ -134,9 +169,9 @@ func ipOk(t *testing.T, dd *DockerDiscovery, domain string, address net.IP) *Con
 	assert.NotNil(t, containerInfo)
 
 	// check as strings here, for us poor mortals
-	assert.Equal(t, address.String(), containerInfo.address.String())
+	assert.Equal(t, address.String(), containerInfo[0].address.String())
 
-	return containerInfo
+	return containerInfo[0]
 }
 
 // simple check

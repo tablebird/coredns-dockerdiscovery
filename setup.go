@@ -21,100 +21,127 @@ func init() {
 	})
 }
 
+func createPlugins(c *caddy.Controller) ([]*DockerDiscovery, error) {
+	plugins := make([]*DockerDiscovery, 0)
+
+	for c.Next() {
+
+		dd, err := createPlugin(c)
+		if err != nil {
+			return nil, err
+		}
+		plugins = append(plugins, dd)
+	}
+
+	if len(plugins) == 0 {
+		return nil, c.Errf("no docker discovery plugins configured")
+	}
+
+	return plugins, nil
+}
+
 // TODO(kevinjqiu): add docker endpoint verification
 func createPlugin(c *caddy.Controller) (*DockerDiscovery, error) {
 	dd := NewDockerDiscovery(defaultDockerEndpoint)
 	labelResolver := &LabelResolver{hostLabel: "coredns.dockerdiscovery.host"}
 	dd.resolvers = append(dd.resolvers, labelResolver)
 
-	for c.Next() {
-		args := c.RemainingArgs()
-		if len(args) == 1 {
-			dd.dockerEndpoint = args[0]
-		}
+	args := c.RemainingArgs()
 
-		if len(args) > 1 {
-			return dd, c.ArgErr()
-		}
+	dd.dockerEndpoint = args
 
-		for c.NextBlock() {
-			var value = c.Val()
-			switch value {
-			case "domain":
-				var resolver = &SubDomainContainerNameResolver{
-					domain: defaultDockerDomain,
-				}
-				dd.resolvers = append(dd.resolvers, resolver)
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				resolver.domain = c.Val()
-			case "hostname_domain":
-				var resolver = &SubDomainHostResolver{
-					domain: defaultDockerDomain,
-				}
-				dd.resolvers = append(dd.resolvers, resolver)
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				resolver.domain = c.Val()
-			case "compose_domain":
-				var resolver = &ComposeResolver{
-					domain: defaultDockerDomain,
-				}
-				dd.resolvers = append(dd.resolvers, resolver)
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				resolver.domain = c.Val()
-			case "network_aliases":
-				var resolver = &NetworkAliasesResolver{
-					network: "",
-				}
-				dd.resolvers = append(dd.resolvers, resolver)
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				resolver.network = c.Val()
-			case "label":
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				labelResolver.hostLabel = c.Val()
-			case "ttl":
-				if !c.NextArg() {
-					return dd, c.ArgErr()
-				}
-				ttl, err := strconv.ParseUint(c.Val(), 10, 32)
-				if err != nil {
-					return dd, err
-				}
-				if ttl > 0 {
-					dd.ttl = uint32(ttl)
-				}
-			default:
-				return dd, c.Errf("unknown property: '%s'", c.Val())
+	for c.NextBlock() {
+		var value = c.Val()
+		switch value {
+		case "domain":
+			var resolver = &SubDomainContainerNameResolver{
+				domain: defaultDockerDomain,
 			}
+			dd.resolvers = append(dd.resolvers, resolver)
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			resolver.domain = c.Val()
+		case "hostname_domain":
+			var resolver = &SubDomainHostResolver{
+				domain: defaultDockerDomain,
+			}
+			dd.resolvers = append(dd.resolvers, resolver)
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			resolver.domain = c.Val()
+		case "compose_domain":
+			var resolver = &ComposeResolver{
+				domain: defaultDockerDomain,
+			}
+			dd.resolvers = append(dd.resolvers, resolver)
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			resolver.domain = c.Val()
+		case "network_aliases":
+			var resolver = &NetworkAliasesResolver{
+				network: "",
+			}
+			dd.resolvers = append(dd.resolvers, resolver)
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			resolver.network = c.Val()
+		case "label":
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			labelResolver.hostLabel = c.Val()
+		case "ttl":
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			ttl, err := strconv.ParseUint(c.Val(), 10, 32)
+			if err != nil {
+				return dd, err
+			}
+			if ttl > 0 {
+				dd.ttl = uint32(ttl)
+			}
+		default:
+			return dd, c.Errf("unknown property: '%s'", c.Val())
 		}
 	}
-	dockerClient, err := dockerapi.NewClient(dd.dockerEndpoint)
-	if err != nil {
-		return dd, err
+
+	size := len(dd.dockerEndpoint)
+
+	dockerClients := make([]*dockerapi.Client, size)
+
+	for i := 0; i < size; i++ {
+		var dockerClient, err = dockerapi.NewClient(dd.dockerEndpoint[i])
+		if err != nil {
+			return dd, err
+		}
+		dockerClients[i] = dockerClient
 	}
-	dd.dockerClient = dockerClient
-	go dd.start()
+	dd.dockerClients = dockerClients
+	dd.start()
 	return dd, nil
 }
 
 func setup(c *caddy.Controller) error {
-	dd, err := createPlugin(c)
+	plugins, err := createPlugins(c)
 	if err != nil {
 		return err
 	}
 
-	dnsserver.GetConfig(c).AddPlugin(func(next plugin.Handler) plugin.Handler {
-		dd.Next = next
-		return dd
-	})
+	config := dnsserver.GetConfig(c)
+
+	for i := 0; i < len(plugins); i++ {
+		dd := plugins[i]
+		config.AddPlugin(func(next plugin.Handler) plugin.Handler {
+			dd.Next = next
+			return dd
+		})
+
+	}
+
 	return nil
 }
