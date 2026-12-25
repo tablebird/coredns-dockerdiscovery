@@ -2,9 +2,11 @@ package dockerdiscovery
 
 import (
 	"fmt"
-	dockerapi "github.com/fsouza/go-dockerclient"
 	"log"
+	"net"
 	"strings"
+
+	dockerapi "github.com/fsouza/go-dockerclient"
 )
 
 func normalizeContainerName(container *dockerapi.Container) string {
@@ -90,4 +92,64 @@ func (resolver NetworkAliasesResolver) resolve(container *dockerapi.Container) (
 	}
 
 	return domains, nil
+}
+
+type NetworkDomainResolver struct {
+	network string
+	domain  string
+}
+
+var _ ContainerDomainResolver = (*NetworkDomainResolver)(nil)
+
+func (resolver *NetworkDomainResolver) resolve(container *dockerapi.Container) ([]string, error) {
+	_, ok := resolver.networkAddress(container)
+	if !ok {
+		return nil, nil
+	}
+
+	return []string{resolver.domainName(container)}, nil
+}
+
+func (resolver *NetworkDomainResolver) resolveNetworkAddresses(container *dockerapi.Container, domains []string) map[string]containerIP {
+	addresses := make(map[string]containerIP)
+	if len(domains) == 0 {
+		return addresses
+	}
+
+	address, ok := resolver.networkAddress(container)
+	if !ok {
+		return addresses
+	}
+
+	for _, domain := range domains {
+		addresses[domain] = address
+	}
+
+	return addresses
+}
+
+func (resolver *NetworkDomainResolver) networkAddress(container *dockerapi.Container) (containerIP, bool) {
+	if container.NetworkSettings == nil {
+		return containerIP{}, false
+	}
+
+	network, ok := container.NetworkSettings.Networks[resolver.network]
+	if !ok {
+		return containerIP{}, false
+	}
+
+	address := containerIP{
+		address:  net.ParseIP(network.IPAddress),
+		address6: net.ParseIP(network.GlobalIPv6Address),
+	}
+	if address.address == nil && address.address6 == nil {
+		return containerIP{}, false
+	}
+
+	return address, true
+}
+
+func (resolver *NetworkDomainResolver) domainName(container *dockerapi.Container) string {
+	domain := strings.TrimSuffix(resolver.domain, ".")
+	return fmt.Sprintf("%s.%s", normalizeContainerName(container), domain)
 }

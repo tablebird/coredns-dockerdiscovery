@@ -2,6 +2,7 @@ package dockerdiscovery
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/coredns/coredns/core/dnsserver"
 	"github.com/coredns/coredns/plugin"
@@ -94,6 +95,18 @@ func createPlugin(c *caddy.Controller) (*DockerDiscovery, error) {
 				return dd, c.ArgErr()
 			}
 			resolver.network = c.Val()
+		case "network_domain":
+			if !c.NextArg() {
+				return dd, c.ArgErr()
+			}
+			network, domain, ok := strings.Cut(c.Val(), "=")
+			if !ok || network == "" || domain == "" {
+				return dd, c.Errf("network_domain must be specified as NETWORK=DOMAIN")
+			}
+			dd.resolvers = append(dd.resolvers, &NetworkDomainResolver{
+				network: network,
+				domain:  domain,
+			})
 		case "label":
 			if !c.NextArg() {
 				return dd, c.ArgErr()

@@ -139,14 +139,17 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 	hostname_domain home.example.org
 	domain docker.loc
 	network_aliases %s
-}`, networkName))
+	network_domain %s=network-a.lan
+	network_domain inquisition=network-b.lan
+}`, networkName, networkName))
 	plugins, err := createPlugins(c)
 
 	log.Printf("plugins: %d", len(plugins))
 
+	if !assert.NoError(t, err) {
+		return
+	}
 	dd := plugins[0]
-
-	assert.Nil(t, err)
 
 	// generate a configuration; tweak to add a second network
 	container := genContainerDefn("", networkName, address.String())
@@ -154,13 +157,15 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 		Aliases:   []string{"myproject.loc"},
 		IPAddress: expectedAddress.String(),
 	}
+	container.Name = "co"
 
 	err = dd.updateContainerInfo(container, dd.dockerClients[0])
 	log.Printf("err: %v", err)
 	assert.Nil(t, err)
 
-	// without label, we expect the "NetworkMode" address to prevail
-	_ = ipOk(t, dd, "label-host.loc.", address)
+	_ = ipOk(t, dd, "co.network-a.lan.", address)
+	_ = ipOk(t, dd, "co.network-b.lan.", expectedAddress)
+	ipNotOk(t, dd, "label-host.loc.")
 
 	// now, update for the label and try this again
 
@@ -169,6 +174,8 @@ func TestMultipleNetworksDockerDiscovery(t *testing.T) {
 	assert.Nil(t, err)
 
 	_ = ipOk(t, dd, "label-host.loc.", expectedAddress)
+	_ = ipOk(t, dd, "co.network-a.lan.", address)
+	_ = ipOk(t, dd, "co.network-b.lan.", expectedAddress)
 
 	return
 }

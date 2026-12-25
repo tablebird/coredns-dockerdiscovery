@@ -15,6 +15,7 @@ Syntax
         domain DOMAIN_NAME
         hostname_domain HOSTNAME_DOMAIN_NAME
         network_aliases DOCKER_NETWORK
+        network_domain NETWORK=DOMAIN
         label LABEL
         compose_domain COMPOSE_DOMAIN_NAME
     }
@@ -27,6 +28,7 @@ Syntax
     "internal" and service of "nginx", if `COMPOSE_DOMAIN_NAME` is
     `compose.loc` the fqdn will be `nginx.internal.compose.loc`
 * `DOCKER_NETWORK`: the name of the docker network. Resolve directly by [network aliases](https://docs.docker.com/v17.09/engine/userguide/networking/configure-dns) (like internal docker dns resolve host by aliases whole network)
+* `NETWORK=DOMAIN`: adds a domain for a specific Docker network. Use one `network_domain` directive per network. The container name is used as the name before the domain, and queries return the address assigned on that network. For example, `network_domain frontend=frontend.lan` and `network_domain backend=backend.lan` give a container named `co` the names `co.frontend.lan` and `co.backend.lan`.
 * `LABEL`: container label of resolving host (by default enable and equals ```coredns.dockerdiscovery.host```)
 
 How To Build
@@ -67,6 +69,8 @@ Example
         docker unix:///var/run/docker.sock {
             domain docker.loc
             hostname_domain docker-host.loc
+            network_domain frontend=frontend.lan
+            network_domain backend=backend.lan
         }
         log
     }

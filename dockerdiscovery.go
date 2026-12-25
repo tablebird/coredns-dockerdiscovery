@@ -16,10 +16,16 @@ import (
 )
 
 type ContainerInfo struct {
-	container *dockerapi.Container
-	address   net.IP
-	address6  net.IP
-	domains   []string // resolved domain
+	container        *dockerapi.Container
+	address          net.IP
+	address6         net.IP
+	domains          []string // resolved domain
+	networkAddresses map[string]containerIP
+}
+
+type containerIP struct {
+	address  net.IP
+	address6 net.IP
 }
 
 type ContainerInfoMap map[string]*ContainerInfo
@@ -27,6 +33,11 @@ type ContainerInfoMap map[string]*ContainerInfo
 type ContainerDomainResolver interface {
 	// return domains without trailing dot
 	resolve(container *dockerapi.Container) ([]string, error)
+}
+
+type containerNetworkDomainResolver interface {
+	ContainerDomainResolver
+	resolveNetworkAddresses(container *dockerapi.Container, domains []string) map[string]containerIP
 }
 
 // DockerDiscovery is a plugin that conforms to the coredns plugin interface
@@ -54,6 +65,10 @@ func NewDockerDiscovery(dockerEndpoint string) *DockerDiscovery {
 func (dd *DockerDiscovery) resolveDomainsByContainer(container *dockerapi.Container) ([]string, error) {
 	var domains []string
 	for _, resolver := range dd.resolvers {
+		if _, ok := resolver.(containerNetworkDomainResolver); ok {
+			continue
+		}
+
 		var d, err = resolver.resolve(container)
 		if err != nil {
 			log.Printf("[docker] Error resolving container domains %s", err)
@@ -74,6 +89,25 @@ func (dd *DockerDiscovery) resolveDomainsByContainer(container *dockerapi.Contai
 	return domains, nil
 }
 
+func (dd *DockerDiscovery) resolveNetworkAddressesByContainer(container *dockerapi.Container) map[string]containerIP {
+	addresses := make(map[string]containerIP)
+	for _, resolver := range dd.resolvers {
+		networkResolver, ok := resolver.(containerNetworkDomainResolver)
+		if !ok {
+			continue
+		}
+		domains, err := resolver.resolve(container)
+		if err != nil {
+			log.Printf("[docker] Error resolving network domains: %s", err)
+			continue
+		}
+		for domain, address := range networkResolver.resolveNetworkAddresses(container, domains) {
+			addresses[domain] = address
+		}
+	}
+	return addresses
+}
+
 func (dd *DockerDiscovery) containerInfoByDomain(requestName string) ([]*ContainerInfo, error) {
 	dd.mutex.RLock()
 	defer dd.mutex.RUnlock()
@@ -83,6 +117,16 @@ func (dd *DockerDiscovery) containerInfoByDomain(requestName string) ([]*Contain
 		for _, d := range containerInfo.domains {
 			if fmt.Sprintf("%s.", d) == requestName { // qualified domain name must be specified with a trailing dot
 				containerInfos = append(containerInfos, containerInfo)
+			}
+		}
+		for d, address := range containerInfo.networkAddresses {
+			if fmt.Sprintf("%s.", d) == requestName {
+				containerInfos = append(containerInfos, &ContainerInfo{
+					container: containerInfo.container,
+					address:   address.address,
+					address6:  address.address6,
+					domains:   []string{d},
+				})
 			}
 		}
 	}
@@ -100,8 +144,10 @@ func (dd *DockerDiscovery) ServeDNS(ctx context.Context, w dns.ResponseWriter, r
 		if len(containerInfos) > 0 {
 			for i := 0; i < len(containerInfos); i++ {
 				containerInfo := containerInfos[i]
-				answer := getAnswer(state.Name(), []net.IP{containerInfo.address}, dd.ttl, false)
-				answers = append(answers, answer...)
+				if containerInfo.address != nil {
+					answer := getAnswer(state.Name(), []net.IP{containerInfo.address}, dd.ttl, false)
+					answers = append(answers, answer...)
+				}
 			}
 		}
 	case dns.TypeAAAA:
@@ -110,7 +156,7 @@ func (dd *DockerDiscovery) ServeDNS(ctx context.Context, w dns.ResponseWriter, r
 			for i := 0; i < len(containerInfos); i++ {
 				containerInfo := containerInfos[i]
 				if containerInfo.address6 != nil {
-					answers = getAnswer(state.Name(), []net.IP{containerInfo.address6}, dd.ttl, true)
+					answers = append(answers, getAnswer(state.Name(), []net.IP{containerInfo.address6}, dd.ttl, true)...)
 				} else if containerInfo.address != nil {
 					// in acordance with https://tools.ietf.org/html/rfc6147#section-5.1.2 we should return an empty answer section if no AAAA records are available and a A record is available when the client requested AAAA
 					record := new(dns.AAAA)
@@ -225,20 +271,33 @@ func (dd *DockerDiscovery) updateContainerInfo(container *dockerapi.Container, d
 	}
 
 	containerAddress, err := dd.getContainerAddress(container, dockerClient, false)
-	if err != nil || containerAddress == nil {
+	if err != nil {
+		containerAddress = nil
+	}
+
+	var containerAddress6 net.IP
+	if err == nil && containerAddress != nil {
+		containerAddress6, _ = dd.getContainerAddress(container, dockerClient, true)
+	}
+
+	domains, _ := dd.resolveDomainsByContainer(container)
+	if containerAddress == nil && containerAddress6 == nil {
+		domains = nil
+	}
+	networkAddresses := dd.resolveNetworkAddressesByContainer(container)
+
+	if err != nil && len(networkAddresses) == 0 {
 		log.Printf("[docker] Remove container entry %s (%s)", normalizeContainerName(container), container.ID[:12])
 		return err
 	}
 
-	containerAddress6, err := dd.getContainerAddress(container, dockerClient, true)
-
-	domains, _ := dd.resolveDomainsByContainer(container)
-	if len(domains) > 0 {
+	if ((containerAddress != nil || containerAddress6 != nil) && len(domains) > 0) || len(networkAddresses) > 0 {
 		dd.containerInfoMap[container.ID] = &ContainerInfo{
-			container: container,
-			address:   containerAddress,
-			address6:  containerAddress6,
-			domains:   domains,
+			container:        container,
+			address:          containerAddress,
+			address6:         containerAddress6,
+			domains:          domains,
+			networkAddresses: networkAddresses,
 		}
 
 		if !isExist {
